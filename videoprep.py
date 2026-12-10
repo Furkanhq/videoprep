@@ -99,11 +99,11 @@ def ffmpeg(*args: object, progress: bool = False) -> subprocess.CompletedProcess
     return result
 
 
-def filter_file_option() -> str:
-    """ffmpeg 7 introduced -/filter:v; -filter_script was removed later."""
+def is_old_ffmpeg() -> bool:
+    """Before ffmpeg 7 two options had other names, which newer versions no longer accept."""
     banner = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout
     version = re.match(r"ffmpeg version n?(\d+)\.", banner)
-    return "-filter_script:v" if version and int(version[1]) < 7 else "-/filter:v"
+    return version is not None and int(version[1]) < 7
 
 
 def probe(path: Path) -> Media:
@@ -556,12 +556,13 @@ def render(
         filters = f"bwdif=deint=interlaced:mode=send_frame,{filters}"  # skips progressive frames
         script = target.with_suffix(".filter")
         script.write_text(filters, encoding="utf-8")
-        video = [filter_file_option(), script, "-c:v", "libx264", "-pix_fmt", "yuv420p"]
-        video += ["-crf", args.crf, "-preset", args.preset]
+        old = is_old_ffmpeg()
+        video = ["-filter_script:v" if old else "-/filter:v", script, "-c:v", "libx264"]
+        video += ["-pix_fmt", "yuv420p", "-crf", args.crf, "-preset", args.preset]
         if ranges is not None:
             video += ["-r", fps, "-map_chapters", -1]  # old chapter times no longer match
-        else:
-            video += ["-enc_time_base", "1/90000"]  # keep the exact time of every frame
+        else:  # keep the exact time of every frame
+            video += ["-vsync" if old else "-fps_mode", "vfr", "-enc_time_base", "1/90000"]
     ffmpeg(
         *("-i", source, *PCM, "-i", pcm, "-map", "0:V:0", "-map", "1:a:0", *video),
         *("-af", audio_filter, "-ar", RATE, "-c:a", "aac", "-b:a", "192k"),

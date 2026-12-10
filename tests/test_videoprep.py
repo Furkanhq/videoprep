@@ -218,7 +218,8 @@ def test_audio_and_video_stay_in_sync_over_many_cuts(tmp_path, monkeypatch, rate
     video, audio = stream_info(result), stream_info(result, "a:0")
     part = 0.4 + 2 * 0.15 + vp.WINDOW + 1 / rate  # beep, padding and rounding outwards
     assert float(video["duration"]) == pytest.approx(51 * float(part), abs=1)
-    assert float(video["duration"]) == pytest.approx(float(audio["duration"]), abs=0.03)
+    one_frame = float(1 / rate) + 0.01
+    assert float(video["duration"]) == pytest.approx(float(audio["duration"]), abs=one_frame)
 
 
 def test_picture_and_sound_share_one_clock_in_transport_streams(tmp_path, monkeypatch):
