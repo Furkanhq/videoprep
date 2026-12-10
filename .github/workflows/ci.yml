@@ -38,13 +38,13 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: pytest -v
 
-      # A real run with a real speech model, because dependency updates can break it.
-      - name: Transcribe synthetic speech
+      # The tests use beeps and no speech model, so this step adds a human voice and a real model.
+      - name: Process a real recording
         if: matrix.os == 'ubuntu-24.04'
         run: |
-          text="Welcome back to the channel. Today we remove the long pauses from this video."
-          ffmpeg -v error -f lavfi -i testsrc2=s=320x180:r=30:d=12 -f lavfi -i "flite=text='$text'" \
-            -af "adelay=2000:all=1,apad" -shortest raw.mp4
-          videoprep raw.mp4 --model tiny.en --language en
+          curl -fsSLO https://raw.githubusercontent.com/SYSTRAN/faster-whisper/v1.2.1/tests/data/jfk.flac
+          ffmpeg -v error -i jfk.flac -f lavfi -i testsrc2=s=320x180:r=30 -map 1 -map 0 -shortest raw.mp4
+          videoprep raw.mp4 --model tiny.en | tee report.txt
           cat raw.clean.srt
-          grep -i "channel" raw.clean.srt
+          grep "parts kept" report.txt
+          grep -i "country" raw.clean.srt

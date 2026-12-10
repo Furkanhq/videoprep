@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Furkan Guven" }]
 keywords = ["ffmpeg", "video", "silence", "loudness", "subtitles", "srt", "whisper"]
-dependencies = ["faster-whisper>=1.1", "truststore>=0.9"]
+dependencies = ["faster-whisper>=1.2.1", "truststore>=0.9"]
 dynamic = ["version"]
 
 [project.urls]

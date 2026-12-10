@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import json
 import logging
@@ -10,6 +11,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -25,11 +27,15 @@ from pathlib import Path
 
 __version__ = "0.1.0"
 
-# Working audio format: 48 kHz, stereo, signed 16-bit little endian.
+# Working audio format: 48 kHz, stereo, 32-bit float little endian.
 RATE = 48_000
 CHANNELS = 2
-SAMPLE_BYTES = 2 * CHANNELS
-PCM = ["-f", "s16le", "-ar", str(RATE), "-ac", str(CHANNELS)]
+SAMPLE_BYTES = 4 * CHANNELS
+PCM = ["-f", "f32le", "-ar", str(RATE), "-ac", str(CHANNELS)]
+
+# ffmpeg starts the clock of .ts and .mpg files at the first stream in use. This second output
+# makes every pass over the source use both streams, so picture and sound share one clock.
+SAME_CLOCK = ["-map", "0:V:0", "-map", "0:a:0", "-c", "copy", "-f", "null", os.devnull]
 
 WINDOW = 0.02  # seconds per loudness reading
 MIN_SOUND = 0.1  # isolated sounds shorter than this are clicks, not speech
@@ -78,8 +84,10 @@ def ffmpeg(*args: object, progress: bool = False) -> subprocess.CompletedProcess
     if progress:
         command += ["-loglevel", "error"]
         command += ["-stats"] if sys.stderr.isatty() else ["-nostats"]
+    # Absolute paths: ffmpeg takes a relative "-a.mp4" for an option and "a:b.mp4" for a URL.
+    command += [arg.absolute() if isinstance(arg, Path) else str(arg) for arg in args]
     result = subprocess.run(
-        [*command, *map(str, args)],
+        command,
         stdout=subprocess.PIPE,
         stderr=None if progress else subprocess.PIPE,
         encoding="utf-8",
@@ -100,7 +108,7 @@ def filter_file_option() -> str:
 
 def probe(path: Path) -> Media:
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path.absolute()],
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -123,7 +131,7 @@ def probe(path: Path) -> Media:
         raise VideoprepError("no audio stream found, there is nothing to process")
     duration = video.get("duration") or info["format"].get("duration")
     return Media(
-        codec=video["codec_name"],
+        codec=video.get("codec_name", "unknown"),
         fps=frame_rate(video),
         duration=float(duration) if duration else None,
         hdr=video.get("color_transfer") in ("smpte2084", "arib-std-b67"),
@@ -131,10 +139,14 @@ def probe(path: Path) -> Media:
 
 
 def frame_rate(stream: dict) -> Fraction:
-    """Pick a constant frame rate; phones and screen recorders often vary it."""
+    """Pick a constant frame rate; phones and screen recorders often vary it.
+
+    A value below 23 is usually a wrong guess after a slow start. A truly slow video gets
+    30, which only repeats pictures and lets the cuts land closer to the speech.
+    """
     for key in ("r_frame_rate", "avg_frame_rate"):
         numerator, _, denominator = stream.get(key, "0/0").partition("/")
-        if int(denominator or 1) and 1 <= Fraction(int(numerator), int(denominator or 1)) <= 240:
+        if int(denominator or 1) and 23 <= Fraction(int(numerator), int(denominator or 1)) <= 240:
             return Fraction(int(numerator), int(denominator or 1))
     return Fraction(30)
 
@@ -144,8 +156,13 @@ def frame_rate(stream: dict) -> Fraction:
 
 def extract_audio(source: Path, target: Path) -> None:
     """Decode to PCM whose first sample sits at time 0, with timestamp gaps filled."""
-    sync = f"aresample={RATE}:async=1:first_pts=0"
-    ffmpeg("-i", source, "-map", "0:a:0", "-af", sync, *PCM, target)
+    # rematrix_maxval keeps surround sound below full scale when it is mixed down to stereo.
+    sync = f"aresample={RATE}:async=1:first_pts=0:rematrix_maxval=1"
+    ffmpeg("-i", source, "-map", "0:a:0", "-af", sync, *PCM, target, *SAME_CLOCK)
+
+
+def pcm_seconds(pcm: Path) -> float:
+    return pcm.stat().st_size / SAMPLE_BYTES / RATE
 
 
 def loudness_envelope(pcm: Path) -> list[float]:
@@ -177,9 +194,10 @@ def pick_threshold(levels: list[float]) -> float | None:
     audible = [level for level in levels if level > -70]
     if not audible:
         return None
-    gate = mean_level(audible) - 10
-    voice = mean_level([level for level in audible if level > gate])
-    noise = max(sorted(levels)[len(levels) // 10], voice - 50)
+    floor = sorted(levels)[len(levels) // 10]
+    gate = max(mean_level(audible) - 10, floor + 6)  # stays above the noise in long pauses
+    voice = mean_level([level for level in audible if level > gate] or [gate])
+    noise = max(floor, voice - 50)
     threshold = min(noise + 0.4 * (voice - noise), voice - 16)
     return threshold if threshold >= noise + 3 else None
 
@@ -205,12 +223,15 @@ def find_sound(
 def to_frames(
     sounds: list[tuple[float, float]], padding: float, duration: float, fps: Fraction
 ) -> list[tuple[int, int]]:
-    """Pad the sounds and snap them to whole video frames, so both streams stay in sync."""
+    """Pad the sounds and snap them to whole video frames, so both streams stay in sync.
+
+    Words start sharply but fade out, so three quarters of the pause go after the sound.
+    """
     total = max(1, round(duration * fps))
     ranges: list[tuple[int, int]] = []
     for start, end in sounds:
-        first = max(0, math.floor((start - padding) * fps))
-        last = min(total, math.ceil((end + padding) * fps))
+        first = max(0, math.floor((start - 0.5 * padding) * fps))
+        last = min(total, math.ceil((end + 1.5 * padding) * fps))
         if ranges and first <= ranges[-1][1]:
             ranges[-1] = (ranges[-1][0], max(last, ranges[-1][1]))
         elif first < last:
@@ -229,11 +250,11 @@ def cut_audio(source: Path, target: Path, ranges: list[tuple[int, int]], fps: Fr
         return stream.read(size).ljust(size, b"\0")  # audio may end before the video
 
     def fade(data: bytes, rising: bool) -> bytes:
-        values = array("h", data)
+        values = array("f", data)
         steps = len(values) // CHANNELS
         for i in range(len(values)):
             step = i // CHANNELS
-            values[i] = int(values[i] * (step if rising else steps - 1 - step) / steps)
+            values[i] *= (step if rising else steps - 1 - step) / steps
         return values.tobytes()
 
     written = 0
@@ -276,16 +297,16 @@ def gain_filter(gain: float, limit: bool) -> str:
 
 def measure_loudness(pcm: Path, chain: str = "anull") -> tuple[float, float]:
     """Return integrated loudness (LUFS) and true peak (dBTP)."""
-    meter = f"{chain},loudnorm=print_format=json"
+    meter = f"{chain},ebur128=peak=true:framelog=verbose"
     log = ffmpeg(*PCM, "-i", pcm, "-af", meter, "-f", "null", os.devnull).stderr
-    report = json.loads(log[log.rindex("{") : log.rindex("}") + 1])
-    return float(report["input_i"]), float(report["input_tp"])
+    loudness, peak = re.findall(r"(?:I|Peak): +(\S+)", log[log.rindex("Summary:") :])
+    return float(loudness), float(peak)
 
 
 def normalize(pcm: Path, target: float) -> tuple[str, str]:
     """Return the filter that reaches the target loudness and a line for the report."""
     loudness, peak = measure_loudness(pcm)
-    if not math.isfinite(loudness):
+    if loudness <= -70:  # what the meter reports for silence
         return "anull", "audio is silent, loudness left unchanged"
     gain = min(target - loudness, MAX_GAIN)
     limit = peak + gain > PEAK_LIMIT
@@ -293,9 +314,9 @@ def normalize(pcm: Path, target: float) -> tuple[str, str]:
     result = loudness + gain
     if limit:  # the limiter takes a little loudness away; measure it and give it back
         result, _ = measure_loudness(pcm, chain)
-        correction = min(target - result, 3.0, MAX_GAIN - gain)
+        correction = min(target - result, 6.0, MAX_GAIN - gain)
         chain = gain_filter(gain + correction, limit)
-        result += correction
+        result, _ = measure_loudness(pcm, chain)
     return chain, f"{loudness:.1f} -> {result:.1f} LUFS"
 
 
@@ -308,7 +329,10 @@ def load_whisper(model: str):
     from faster_whisper import WhisperModel
 
     ctranslate2.set_log_level(logging.ERROR)
-    return WhisperModel(model, compute_type="auto")
+    try:
+        return WhisperModel(model, compute_type="auto")
+    except Exception as error:  # unknown model, failed download, ...
+        raise VideoprepError(f"cannot load the speech model: {error}") from error
 
 
 def transcribe_local(video: Path, workdir: Path, model: str, language: str | None) -> list[Word]:
@@ -326,7 +350,7 @@ def transcribe_local(video: Path, workdir: Path, model: str, language: str | Non
             condition_on_previous_text=False,  # stops one mistake from repeating forever
         )
         return [Word(w.start, w.end, w.word) for segment in segments for w in segment.words or []]
-    except Exception as error:  # unknown model, failed download, missing GPU library, ...
+    except Exception as error:  # out of memory, missing GPU library, ...
         raise VideoprepError(f"transcription failed: {error}") from error
 
 
@@ -337,7 +361,8 @@ def transcribe_api(
     import truststore
 
     audio = workdir / "speech.m4a"
-    ffmpeg("-i", video, "-vn", "-ac", 1, "-ar", 16_000, "-c:a", "aac", "-b:a", "32k", audio)
+    only_sound = ["-vn", "-map_metadata", -1, "-map_chapters", -1]  # no title, no GPS position
+    ffmpeg("-i", video, *only_sound, "-ac", 1, "-ar", 16_000, "-c:a", "aac", "-b:a", "32k", audio)
     if audio.stat().st_size > API_MAX_BYTES:
         raise VideoprepError("too long for the API (25 MB of audio), use --transcribe local")
 
@@ -358,7 +383,7 @@ def transcribe_api(
         f"{url.rstrip('/')}/audio/transcriptions",
         data=body,
         headers={
-            "Authorization": f"Bearer {os.environ[API_KEY_VARIABLE]}",
+            "Authorization": f"Bearer {os.environ[API_KEY_VARIABLE].strip()}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "User-Agent": f"videoprep/{__version__}",
         },
@@ -370,7 +395,7 @@ def transcribe_api(
     except urllib.error.HTTPError as error:
         details = error.read().decode("utf-8", "replace")[:500]
         raise VideoprepError(f"the API answered {error.code}: {details}") from None
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise VideoprepError(f"the API request failed: {error}") from None
 
     if answer.get("text", "").strip() and not answer.get("segments"):
@@ -380,14 +405,16 @@ def transcribe_api(
 
 def spread_words(segment: dict) -> list[Word]:
     """Estimate word times inside a segment from the length of each word."""
-    texts = segment["text"].split()
+    text = " " + " ".join(segment["text"].split())
+    # Chinese and Japanese are written without spaces, so there every character is a word.
+    texts = re.findall(r" ?(?:[\u3040-\u9fff][^\w\s]*|[^\s\u3040-\u9fff]+)", text)
     if not texts:
         return []
-    scale = (segment["end"] - segment["start"]) / sum(len(text) + 1 for text in texts)
+    scale = (segment["end"] - segment["start"]) / sum(map(len, texts))
     words, position = [], segment["start"]
     for text in texts:
-        end = position + (len(text) + 1) * scale
-        words.append(Word(position, end, f" {text}"))
+        end = position + len(text) * scale
+        words.append(Word(position, end, text))
         position = end
     return words
 
@@ -399,7 +426,7 @@ def cue_text(words: list[Word]) -> str:
     return "".join(word.text for word in words).strip()
 
 
-def build_cues(words: list[Word]) -> list[tuple[float, float, str]]:
+def build_cues(words: list[Word], duration: float = math.inf) -> list[tuple[float, float, str]]:
     """Group words into subtitles that break at sentences and pauses."""
     groups: list[list[Word]] = []
     for word in words:
@@ -407,7 +434,12 @@ def build_cues(words: list[Word]) -> list[tuple[float, float, str]]:
             continue
         if groups:
             group = groups[-1]
-            sentence_end = group[-1].text.rstrip("\"'”’»)").endswith((".", "?", "!", "…", "。"))
+            last = group[-1].text.strip()
+            sentence_end = (
+                last.rstrip("\"'”’»)").endswith(tuple(".?!…。？！"))
+                and not word.text.strip()[0].islower()  # "39. ilçe", "etc. and"
+                and not re.fullmatch(r"(\d\d?|Dr|Doç|Mr|Mrs|Ms|Prof|St)\.", last)  # "3. Oktober"
+            )
             long_enough = group[-1].end - group[0].start >= CUE_MIN_SECONDS
             if word.start - group[-1].end < CUE_GAP and not (sentence_end and long_enough):
                 group.append(word)
@@ -417,9 +449,8 @@ def build_cues(words: list[Word]) -> list[tuple[float, float, str]]:
     parts = [part for group in groups for part in split_group(group)]
     cues = []
     for index, part in enumerate(parts):
-        end = max(part[-1].end, part[0].start + CUE_MIN_SECONDS)
-        if index + 1 < len(parts):
-            end = min(end, parts[index + 1][0].start)
+        limit = parts[index + 1][0].start if index + 1 < len(parts) else max(duration, part[-1].end)
+        end = min(max(part[-1].end, part[0].start + CUE_MIN_SECONDS), limit)
         if end > part[0].start:
             cues.append((part[0].start, end, two_lines(cue_text(part))))
     return cues
@@ -434,7 +465,11 @@ def split_group(words: list[Word]) -> list[list[Word]]:
 
     def cost(index: int) -> float:
         distance = abs(len(cue_text(words[:index])) / total - 0.5)
-        return distance - (0.2 if words[index - 1].text.endswith((",", ";", ":")) else 0)
+        if words[index - 1].text.endswith(tuple(",;:、，")):
+            distance -= 0.2
+        if not words[index].text.startswith(" "):  # inside a word, as in "6-year|-old"
+            distance += 0.3
+        return distance
 
     middle = min(range(1, len(words)), key=cost)
     return split_group(words[:middle]) + split_group(words[middle:])
@@ -473,7 +508,7 @@ def clock(seconds: float) -> str:
 def plan_cuts(pcm: Path, media: Media, args: argparse.Namespace) -> list[tuple[int, int]] | None:
     """Return the frame ranges to keep, or None to keep the whole video."""
     levels = loudness_envelope(pcm)
-    duration = media.duration or len(levels) * WINDOW
+    duration = max(media.duration or 0, len(levels) * WINDOW)  # the sound may be longer
     threshold = pick_threshold(levels) if args.threshold is None else args.threshold
     if threshold is None:
         print("  cuts      none: voice and background are too close, try --threshold")
@@ -488,7 +523,8 @@ def plan_cuts(pcm: Path, media: Media, args: argparse.Namespace) -> list[tuple[i
         print(f"  cuts      none: no pause below {threshold:.0f} dB is long enough")
         return None
     print(
-        f"  cuts      {clock(duration)} -> {clock(kept)}, {len(ranges)} parts kept, "
+        f"  cuts      {clock(duration)} -> {clock(kept)}, "
+        f"{len(ranges)} part{'s' * (len(ranges) > 1)} kept, "
         f"{100 * (1 - kept / duration):.0f}% removed (below {threshold:.0f} dB)"
     )
     return ranges
@@ -508,6 +544,8 @@ def render(
         if media.codec == "hevc":
             video += ["-tag:v", "hvc1"]  # Apple players need this tag
     else:
+        if media.hdr:
+            print("  warning   HDR video is re-encoded as 8-bit, colors may look different")
         fps = media.fps
         filters = "crop=trunc(iw/2)*2:trunc(ih/2)*2"  # H.264 needs even dimensions
         if ranges is not None:
@@ -515,22 +553,28 @@ def render(
                 f"fps={fps}:start_time=0,select='{select_expression(ranges)}',"
                 f"setpts=N*{fps.denominator}/({fps.numerator}*TB),{filters}"
             )
+        filters = f"bwdif=deint=interlaced:mode=send_frame,{filters}"  # skips progressive frames
         script = target.with_suffix(".filter")
         script.write_text(filters, encoding="utf-8")
         video = [filter_file_option(), script, "-c:v", "libx264", "-pix_fmt", "yuv420p"]
         video += ["-crf", args.crf, "-preset", args.preset]
         if ranges is not None:
             video += ["-r", fps, "-map_chapters", -1]  # old chapter times no longer match
+        else:
+            video += ["-enc_time_base", "1/90000"]  # keep the exact time of every frame
     ffmpeg(
         *("-i", source, *PCM, "-i", pcm, "-map", "0:V:0", "-map", "1:a:0", *video),
         *("-af", audio_filter, "-ar", RATE, "-c:a", "aac", "-b:a", "192k"),
-        *("-movflags", "+faststart", target),
+        *("-movflags", "+faststart", target, *SAME_CLOCK),
         progress=True,
     )
 
 
 def process(source: Path, args: argparse.Namespace) -> None:
     print(source.name)
+    if len(args.videos) > 1 and source.name.endswith(".clean.mp4"):  # matched by *.mp4
+        print("  skipped, this is the result of an earlier run")
+        return
     if not source.is_file():
         raise VideoprepError("file not found")
     folder = args.output_dir or source.parent
@@ -550,6 +594,9 @@ def process(source: Path, args: argparse.Namespace) -> None:
         workdir = Path(temporary)
         audio = workdir / "audio.pcm"
         extract_audio(source, audio)
+        if media.duration and pcm_seconds(audio) < media.duration - 1:
+            end = clock(pcm_seconds(audio))
+            print(f"  warning   the sound ends at {end}, the file may be incomplete")
 
         ranges = None if args.no_cut else plan_cuts(audio, media, args)
         if args.dry_run:
@@ -564,23 +611,32 @@ def process(source: Path, args: argparse.Namespace) -> None:
             audio_filter, report = normalize(audio, args.lufs)
             print(f"  loudness  {report}")
 
-        if media.hdr and ranges is not None:
-            print("  warning   HDR video is re-encoded as 8-bit, colors may look different")
         draft = workdir / "video.mp4"
         render(source, audio, draft, media, ranges, audio_filter, args)
+        # ffmpeg reports success even when the drive with the source is unplugged halfway.
+        if not source.is_file() and (probe(draft).duration or 0) < pcm_seconds(audio) - 1:
+            raise VideoprepError("the source disappeared, is its drive still connected?")
         audio.unlink()
         os.replace(draft, output)
         print(f"  video     {output}")
 
         if args.transcribe != "none":
+            subtitles.unlink(missing_ok=True)  # an old one would not match if this fails
             model = args.model or DEFAULT_MODEL[args.transcribe]
             if args.transcribe == "local":
                 words = transcribe_local(output, workdir, model, args.language)
             else:
                 words = transcribe_api(output, workdir, model, args.language, args.api_url)
-            cues = build_cues(words)
+            cues = build_cues(words, probe(output).duration or math.inf)
             subtitles.write_text(to_srt(cues), encoding="utf-8")
             print(f"  subtitles {subtitles} ({len(cues)} entries)")
+
+
+def expand(video: Path) -> list[Path]:
+    """Look up *.mp4 here too, because the Windows shells pass it on as it is."""
+    if "*" not in video.name or video.exists():
+        return [video]
+    return sorted(video.parent.glob(video.name)) or [video]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -625,6 +681,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--min-silence must be positive and --padding cannot be negative")
     if not -70 <= args.lufs <= -5:
         parser.error("--lufs must be between -70 and -5")
+    if not args.api_url.startswith(("http://", "https://")):
+        parser.error("--api-url must start with http:// or https://")
+    args.videos = [path for video in args.videos for path in expand(video)]
+    results = [(args.output_dir or video.parent) / video.stem for video in args.videos]
+    for result in results:
+        if results.count(result) > 1:
+            parser.error(f"two inputs would both become {result}.clean.mp4")
     return args
 
 
@@ -635,31 +698,48 @@ def check_setup(args: argparse.Namespace) -> None:
             raise VideoprepError(f"{tool} not found, install it from https://ffmpeg.org")
     if args.dry_run:
         return
-    if args.transcribe == "local" and not importlib.util.find_spec("faster_whisper"):
-        raise VideoprepError("faster-whisper is missing: pip install faster-whisper")
+    if args.transcribe == "local":
+        if not importlib.util.find_spec("faster_whisper"):
+            raise VideoprepError("faster-whisper is missing: pip install faster-whisper")
+        print("loading the speech model (the first run downloads it)")
+        model = args.model or DEFAULT_MODEL["local"]
+        languages = load_whisper(model).supported_languages
+        if args.language and args.language not in languages:
+            raise VideoprepError(
+                f"model {model!r} has no language {args.language!r}, use a code like en or tr"
+            )
     if args.transcribe == "api" and not os.environ.get(API_KEY_VARIABLE):
         raise VideoprepError(f"set {API_KEY_VARIABLE} to use --transcribe api")
 
 
+def stop(number: int, frame: object) -> None:
+    """kill or a closed terminal: stop like Ctrl-C, so the temporary files go away."""
+    signal.signal(number, signal.SIG_IGN)  # a closed terminal sends the signal twice
+    raise KeyboardInterrupt
+
+
 def main() -> int:
     args = parse_args()
+    for number in {signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)}:  # Windows: no SIGHUP
+        if signal.getsignal(number) == signal.SIG_DFL:  # keeps nohup working
+            signal.signal(number, stop)
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace", line_buffering=True)
+    failed = 0
     try:
         check_setup(args)
+        for video in args.videos:
+            try:
+                process(video, args)
+            except (VideoprepError, OSError) as error:  # OSError: full disk, read-only folder, ...
+                print(f"  error: {error}", file=sys.stderr)
+                failed += 1
     except VideoprepError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    failed = 0
-    for video in args.videos:
-        try:
-            process(video, args)
-        except VideoprepError as error:
-            print(f"  error: {error}", file=sys.stderr)
-            failed += 1
-        except KeyboardInterrupt:
-            print("\nstopped", file=sys.stderr)
-            return 130
+    except KeyboardInterrupt:
+        print("\nstopped", file=sys.stderr)
+        return 130
     return 1 if failed else 0
 
 

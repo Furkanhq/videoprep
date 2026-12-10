@@ -10,9 +10,10 @@ One command that turns a raw recording into something you can edit or publish. I
 
 ```console
 $ videoprep raw.mp4
+loading the speech model (the first run downloads it)
 raw.mp4
   cuts      0:39 -> 0:24, 5 parts kept, 39% removed (below -54 dB)
-  loudness  -30.9 -> -14.0 LUFS
+  loudness  -30.8 -> -14.0 LUFS
   video     raw.clean.mp4
   subtitles raw.clean.srt (7 entries)
 ```
@@ -44,7 +45,7 @@ videoprep raw.mp4 --no-cut                 # keep the pauses and the original pi
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--min-silence` | `0.6` | Shortest pause to cut, in seconds |
-| `--padding` | `0.15` | Pause to keep around speech, in seconds |
+| `--padding` | `0.15` | Pause to keep on each side of speech, in seconds. Words fade out slowly, so most of it goes after them |
 | `--threshold` | automatic | Silence level in dB, for example `-40` |
 | `--lufs` | `-14` | Target loudness: -14 suits YouTube, -16 podcasts, -23 European TV |
 | `--model` | `small` | Whisper model, for example `large-v3-turbo` for better accuracy |
@@ -66,10 +67,11 @@ export VIDEOPREP_API_KEY=...
 videoprep raw.mp4 --transcribe api
 ```
 
-Only the sound of the finished video is uploaded. Use `--api-url` and `--model` for
-another service. The model has to return timestamps: OpenAI's `whisper-1` does, but OpenAI
+Only the sound of the finished video is uploaded, without its title, location or other
+metadata. Use `--api-url` and `--model` for another service. The model has to return
+timestamps as `verbose_json`: OpenAI's `whisper-1` does, but OpenAI
 [retires it on 26 February 2027](https://developers.openai.com/api/docs/deprecations), and
-its newer models return text only.
+its newer models do not offer this format.
 
 ## How it works
 
@@ -77,17 +79,21 @@ its newer models return text only.
   between the background noise and the voice of that recording. A fixed level would
   cut words in a quiet recording and miss pauses in a noisy one.
 - **Cutting.** Cuts are placed on whole video frames, and the sound is cut at the matching
-  sample, so picture and sound cannot drift apart. The tests check this on a video with 51
-  cuts at 25, 29.97 and 60 frames per second.
-- **Loudness.** One constant gain for the whole video, measured after cutting, with a limiter for the
-  peaks. The balance between loud and quiet passages stays as you recorded it.
+  sample, so picture and sound cannot drift apart. The tests check this on a video cut into
+  51 parts, at 25, 29.97 and 60 frames per second.
+- **Loudness.** One constant gain for the whole video, measured after cutting, with a limiter for
+  the peaks. The balance between loud and quiet passages stays as you recorded it. With very
+  strong peaks the result can stay a little below the target; the output shows the level reached.
 - **Subtitles.** The speech is transcribed from the finished video. Entries break at
   sentences, commas and pauses, with two lines at most.
 
 ## Limits
 
-- It finds quiet, not boredom: "um", typing and background music are sound, so they stay.
-- When voice and background noise are almost equally loud, nothing is cut. Set `--threshold` yourself.
+- It finds quiet, not boredom: "um", typing, clicks and background music are sound, so they stay.
+- When voice and background noise are almost equally loud, nothing is cut. Pauses can also stay
+  when the microphone was muted for a while. Set `--threshold` yourself in both cases.
+- A second voice that is much quieter than the first can lose the ends of words. `--padding 0.25`
+  prevents most of that.
 - Only the first video and the first audio track are used.
 - Video with cuts is re-encoded as 8-bit H.264. HDR recordings lose their HDR look.
 - The API accepts up to 25 MB, about 100 minutes of speech. Longer videos need the local engine.
