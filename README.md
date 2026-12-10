@@ -22,14 +22,17 @@ The original file is never changed.
 
 ## Install
 
-You need Python 3.10 or newer and [ffmpeg](https://ffmpeg.org/download.html)
-(`brew install ffmpeg`, `apt install ffmpeg` or `choco install ffmpeg`). Then:
+You need [ffmpeg](https://ffmpeg.org/download.html) (`brew install ffmpeg`,
+`apt install ffmpeg` or `choco install ffmpeg`) and
+[uv](https://docs.astral.sh/uv/getting-started/installation/), which downloads Python if it
+is missing. Then:
 
 ```bash
-uv tool install git+https://github.com/Furkanhq/videoprep
+uv tool install https://github.com/Furkanhq/videoprep/archive/main.zip
 ```
 
-or, with pipx, `pipx install git+https://github.com/Furkanhq/videoprep`.
+If you already have Python 3.10 or newer, [pipx](https://pipx.pypa.io/) works too:
+`pipx install https://github.com/Furkanhq/videoprep/archive/main.zip`.
 
 ## Use
 
